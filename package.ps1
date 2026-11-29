@@ -1,32 +1,29 @@
 param (
-    [string]$modName,
-    [string]$modVersion
+    [ValidatePattern('^[\w.-]+$')][string]$modName = 'DrakiaXYZ-QuestTracker',
+    [ValidatePattern('^[\w.-]+$')][string]$modVersion = '1.7.0',
+    [Parameter(Mandatory)][string]$bundlePath
 )
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$bundle = (Resolve-Path -LiteralPath $bundlePath).Path
+$dll = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "bin/Package/net10.0/$modName.dll")).Path
+$license = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'LICENSE.txt')).Path
 
-# Configuration
-$packageDir = '.\Package'
-$artifactDir = '.\bin\Package\netstandard2.1'
-
-# Make sure our CWD is where the script lives
-Set-Location $PSScriptRoot
-
-Write-Host ('Packaging {0} v{1}' -f $modName, $modVersion)
-
-# Create the package structure
-$bepInExDir = '{0}\BepInEx' -f $packageDir
-$pluginsDir = '{0}\plugins\{1}' -f $bepInExDir, $modName
-$null = mkdir $pluginsDir -ea 0
-
-# Copy required files to the package structure
-$artifactPath = ('{0}\{1}.dll' -f $artifactDir, $modName)
-Copy-Item $artifactPath -Destination $pluginsDir
-
-# Create the archive
-$archivePath = '{0}\{1}-{2}.7z' -f $packageDir, $modName, $modVersion
-if (Test-Path $archivePath)
-{
-    Remove-Item $archivePath
+$target = (New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'Package')).FullName
+$destination = Join-Path $target "$modName-$modVersion.zip"
+$temporary = Join-Path $target ([IO.Path]::GetRandomFileName())
+$prefix = "BepInEx/plugins/$modName"
+try {
+    $archive = [IO.Compression.ZipFile]::Open($temporary, 'Create')
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $dll, "$prefix/$modName.dll")
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $bundle, "$prefix/questtrackerui.bundle")
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $license, "$prefix/LICENSE.txt")
+    } finally {
+        $archive.Dispose()
+    }
+    Move-Item -LiteralPath $temporary -Destination $destination -Force
+} finally {
+    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
 }
-7z a $archivePath $bepInExDir
-
-Write-Host ('Mod packaging complete')
+Write-Output $destination

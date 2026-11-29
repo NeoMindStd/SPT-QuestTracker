@@ -1,4 +1,8 @@
 ﻿using BepInEx;
+using BepInEx.Unity.IL2CPP;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Injection;
+using Il2CppInterop.Runtime.InteropTypes;
 using DrakiaXYZ.QuestTracker.Components;
 using DrakiaXYZ.QuestTracker.Helpers;
 using DrakiaXYZ.QuestTracker.VersionChecker;
@@ -6,13 +10,10 @@ using EFT;
 using EFT.Quests;
 using EFT.UI;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 using System;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Reflection;
-using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -20,78 +21,86 @@ using UnityEngine.UI;
 namespace DrakiaXYZ.QuestTracker
 {
     [BepInPlugin("xyz.drakia.questtracker", "DrakiaXYZ-QuestTracker", "1.7.0")]
-    [BepInDependency("com.SPT.core", "4.1.0")]
-    public class QuestTrackerPlugin : BaseUnityPlugin
+    [BepInDependency("com.sptushonka.core", "5.0.0")]
+    public class QuestTrackerPlugin : BasePlugin
     {
         public static string PluginFolder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         public static string ConfigFolder = Path.Combine(PluginFolder, "config");
-        public static bool TasksScreenActive = false;
-        public static bool QuestsScreenActive = false;
-        public static GraphicRaycaster[] GraphicsRaycasters;
+        internal static TasksScreen ActiveTasksScreen;
+        internal static QuestsScreen ActiveQuestsScreen;
 
         public static Color TrackedColor = new Color(0, 72, 87);
         public static Color TrackedConditionColor = new Color(0, 72, 87);
         public static string TrackedStatus = "Tracked!";
         public static string ConditionTracked = "(Tracked!)";
+        private AssetBundle _uiBundle;
 
-        private List<RaycastResult> _hits = new List<RaycastResult>();
-        private EventSystem _eventSystem;
+        private Il2CppSystem.Collections.Generic.List<RaycastResult> _hits;
 
-        private static FieldInfo _taskQuestClassField;
-
-        private static FieldInfo _objectiveQuestField;
-        private static FieldInfo _objectiveConditionField;
-        private static FieldInfo _questListSelectedField;
-
-        public void Awake()
+        public override void Load()
         {
-            if (!TarkovVersion.CheckEftVersion(Logger, Info, Config))
+            if (!TarkovVersion.CheckEftVersion(Log, MetadataHelper.GetMetadata(this), Config))
             {
                 throw new Exception($"Invalid EFT Version");
             }
 
             Settings.Init(Config);
-            QuestsTracker.SetLogger(Logger);
+            QuestsTracker.SetLogger(Log);
             Directory.CreateDirectory(ConfigFolder);
 
-            _eventSystem = FindObjectOfType<EventSystem>();
-
-            _taskQuestClassField = AccessTools.Field(typeof(NotesTask), "_quest");
-            _objectiveQuestField = AccessTools.Field(typeof(QuestObjectiveView), "_quest");
-            _objectiveConditionField = AccessTools.Field(typeof(QuestObjectiveView), "Condition");
-            _questListSelectedField = AccessTools.Field(typeof(QuestsListView), "_questListItemSelected");
+            LoadBundle();
+            ClassInjector.RegisterTypeInIl2Cpp<QuestTrackerComponent>();
+            ClassInjector.RegisterTypeInIl2Cpp<QuestTrackerPanelComponent>();
+            AddComponent<QuestTrackerInputComponent>().Plugin = this;
 
             new MainMenuControllerShowScreenPatch().Enable();
             new NewGamePatch().Enable();
 
             // Player task list
             new TasksScreenShowPatch().Enable();
-            new TasksScreenClosePatch().Enable();
             new NotesTaskStatusPatch().Enable();
             new TasksScreenStatusComparePatch().Enable();
 
             // Vendor quest list
             new QuestsScreenShowPatch().Enable();
-            new QuestsScreenClosePatch().Enable();
             new QuestsListItemUpdateViewPatch().Enable();
+            new QuestViewUpdateViewPatch().Enable();
 
             // Condition tracking
             new QuestObjectiveViewShowPatch().Enable();
-
-            // Load UI bundle
-            LoadBundle();
         }
 
-        public void Update()
+        internal void OnUpdate()
         {
+            if (!Input.GetMouseButtonDown(1))
+            {
+                return;
+            }
+
+            bool tasksScreenActive = ActiveTasksScreen != null && ActiveTasksScreen.isActiveAndEnabled;
+            bool questsScreenActive = ActiveQuestsScreen != null && ActiveQuestsScreen.isActiveAndEnabled;
+            var eventSystem = EventSystem.current;
+            if ((!tasksScreenActive && !questsScreenActive) || eventSystem == null)
+            {
+                return;
+            }
+
+            var eventData = new PointerEventData(eventSystem) { position = Input.mousePosition };
+            _hits ??= new Il2CppSystem.Collections.Generic.List<RaycastResult>();
+            _hits.Clear();
+            foreach (var raycaster in UnityEngine.Object.FindObjectsByType<GraphicRaycaster>(FindObjectsSortMode.InstanceID))
+            {
+                raycaster.Raycast(eventData, _hits);
+            }
+
             // Character task list
-            if (TasksScreenActive && Input.GetMouseButtonDown(1))
+            if (tasksScreenActive)
             {
                 QuestObjectiveView questObjective = GetObjectUnderMouse<QuestObjectiveView>();
                 if (questObjective != null)
                 {
-                    var quest = _objectiveQuestField.GetValue(questObjective) as Quest;
-                    var condition = _objectiveConditionField.GetValue(questObjective) as Condition;
+                    var quest = questObjective._quest;
+                    var condition = questObjective.Condition;
 
                     HandleConditionRightClick(quest, condition);
                     UpdateConditionDescription(questObjective, quest, condition);
@@ -110,7 +119,7 @@ namespace DrakiaXYZ.QuestTracker
                 NotesTask notesTask = GetObjectUnderMouse<NotesTask>();
                 if (notesTask != null)
                 {
-                    var quest = _taskQuestClassField.GetValue(notesTask) as Quest;
+                    var quest = notesTask._quest;
                     HandleQuestRightClick(quest);
 
                     // Update the task status
@@ -124,12 +133,12 @@ namespace DrakiaXYZ.QuestTracker
             }
 
             // Trader task list
-            if (QuestsScreenActive && Input.GetMouseButtonDown(1))
+            if (questsScreenActive)
             {
                 QuestsScreen questScreen = null;
 
                 // Handle toggling quests
-                QuestListItem questListItem = GetObjectUnderMouse<QuestListItem>();
+                QuestListItemView questListItem = GetObjectUnderMouse<QuestListItemView>();
                 if (questListItem != null)
                 {
                     HandleQuestRightClick(questListItem.Quest);
@@ -142,8 +151,8 @@ namespace DrakiaXYZ.QuestTracker
                 QuestObjectiveView questObjective = GetObjectUnderMouse<QuestObjectiveView>();
                 if (questObjective != null)
                 {
-                    var quest = _objectiveQuestField.GetValue(questObjective) as Quest;
-                    var condition = _objectiveConditionField.GetValue(questObjective) as Condition;
+                    var quest = questObjective._quest;
+                    var condition = questObjective.Condition;
                     HandleConditionRightClick(quest, condition);
 
                     questScreen = questObjective.GetComponentInParent<QuestsScreen>();
@@ -156,14 +165,18 @@ namespace DrakiaXYZ.QuestTracker
                     var questListView = questScreen.GetComponentInChildren<QuestsListView>();
                     if (questListView != null)
                     {
-                        QuestListItem selected = _questListSelectedField.GetValue(questListView) as QuestListItem;
-                        selected.UpdateView();
+                        var selected = questListView._selectedQuestView;
+                        if (selected != null)
+                        {
+                            selected.UpdateView();
+                        }
                     }
 
                     // Update the objective list
                     var questView = questScreen.GetComponentInChildren<QuestView>();
                     if (questView != null)
                     {
+                        questView.UpdateView();
                         UpdateTaskConditions(questView.gameObject);
                     }
                 }
@@ -172,6 +185,11 @@ namespace DrakiaXYZ.QuestTracker
 
         private void HandleQuestRightClick(Quest quest)
         {
+            if (quest == null)
+            {
+                return;
+            }
+
             // If the quest isn't in progress, don't do anything
             EQuestStatus status = quest.QuestStatus;
             if (status != EQuestStatus.Started && status != EQuestStatus.AvailableForFinish && status != EQuestStatus.MarkedAsFailed)
@@ -193,6 +211,11 @@ namespace DrakiaXYZ.QuestTracker
 
         private void HandleConditionRightClick(Quest quest, Condition condition)
         {
+            if (quest == null || condition == null)
+            {
+                return;
+            }
+
             // If the quest isn't in progress, don't do anything
             EQuestStatus status = quest.QuestStatus;
             if (status != EQuestStatus.Started && status != EQuestStatus.AvailableForFinish && status != EQuestStatus.MarkedAsFailed)
@@ -225,25 +248,16 @@ namespace DrakiaXYZ.QuestTracker
             QuestsTracker.Save();
         }
 
-        private T GetObjectUnderMouse<T>() where T : class
+        private T GetObjectUnderMouse<T>() where T : Il2CppObjectBase
         {
-            // Get the elements under where the user clicked
-            var eventData = new PointerEventData(_eventSystem) { position = Input.mousePosition };
-            _hits.Clear();
-            foreach (var graphicsRaycaster in GraphicsRaycasters)
-            {
-                graphicsRaycaster.Raycast(eventData, _hits);
-            }
-
-            // Check if the user clicked on the requested type
-            T targetElement;
-            foreach (var result in _hits)
+            for (int i = 0; i < _hits.Count; i++)
             {
                 // Loop through the hit, and all parents, to look for the object
-                var element = result.gameObject;
+                var element = _hits[i].gameObject;
                 while (element != null)
                 {
-                    if ((targetElement = element.GetComponent<T>()) != null)
+                    var targetElement = element.GetComponent<T>();
+                    if (targetElement != null)
                     {
                         return targetElement;
                     }
@@ -260,8 +274,12 @@ namespace DrakiaXYZ.QuestTracker
          */
         private void UpdateTaskStatus(NotesTask notesTask)
         {
-            var quest = _taskQuestClassField.GetValue(notesTask) as Quest;
+            var quest = notesTask._quest;
             var statusLabel = notesTask._statusLabel;
+            if (quest == null || statusLabel == null)
+            {
+                return;
+            }
 
             if (QuestsTracker.IsTracked(quest))
             {
@@ -292,8 +310,8 @@ namespace DrakiaXYZ.QuestTracker
             var questObjectives = parentObject.GetComponentsInChildren<QuestObjectiveView>();
             foreach (var questObjective in questObjectives)
             {
-                var quest = _objectiveQuestField.GetValue(questObjective) as Quest;
-                var condition = _objectiveConditionField.GetValue(questObjective) as Condition;
+                var quest = questObjective._quest;
+                var condition = questObjective.Condition;
 
                 UpdateConditionDescription(questObjective, quest, condition);
             }
@@ -302,11 +320,17 @@ namespace DrakiaXYZ.QuestTracker
         private void LoadBundle()
         {
             var bundlePath = Path.Combine(PluginFolder, "questtrackerui.bundle");
-            var bundle = AssetBundle.LoadFromFile(bundlePath);
+            // EFT strips LoadFromFile, but retains the async entry and its
+            // GetAssetBundleBlocking getter. Preserve synchronous setup through
+            // those actual native methods instead of the unstripped stub.
+            var request = AssetBundle.LoadFromFileAsync(bundlePath);
+            var bundle = request?.assetBundle;
             if (bundle == null)
             {
                 throw new Exception($"Error loading bundle: {bundlePath}");
             }
+            _uiBundle = bundle;
+            _uiBundle.hideFlags |= HideFlags.DontUnloadUnusedAsset;
 
             QuestTrackerPanelComponent.QuestTrackerPanelPrefab = LoadAsset<GameObject>(bundle, "Assets/QuestTrackerPanel.prefab");
             QuestTrackerPanelComponent.QuestEntryPrefab = LoadAsset<GameObject>(bundle, "Assets/QuestEntry.prefab");
@@ -315,19 +339,25 @@ namespace DrakiaXYZ.QuestTracker
 
         private T LoadAsset<T>(AssetBundle bundle, string assetPath) where T : UnityEngine.Object
         {
-            T asset = bundle.LoadAsset<T>(assetPath);
+            T asset = bundle.LoadAsset(assetPath, Il2CppType.Of<T>())?.TryCast<T>();
 
             if (asset == null)
             {
                 throw new Exception($"Error loading asset {assetPath}");
             }
-
-            DontDestroyOnLoad(asset);
+            // Managed static fields are not native Unity asset roots. Raid scene
+            // transitions call UnloadUnusedAssets and otherwise destroy these.
+            asset.hideFlags |= HideFlags.DontUnloadUnusedAsset;
             return asset;
         }
 
         public static void UpdateConditionDescription(QuestObjectiveView questObjective, Quest quest, Condition condition)
         {
+            if (quest == null || condition == null)
+            {
+                return;
+            }
+
             string descriptionText = condition.FormattedDescription;
             if (!condition.IsNecessary)
             {
@@ -341,6 +371,18 @@ namespace DrakiaXYZ.QuestTracker
             }
 
             questObjective._description.text = descriptionText;
+        }
+    }
+
+    internal class QuestTrackerInputComponent : MonoBehaviour
+    {
+        public QuestTrackerInputComponent(IntPtr pointer) : base(pointer) { }
+
+        internal QuestTrackerPlugin Plugin;
+
+        private void Update()
+        {
+            Plugin?.OnUpdate();
         }
     }
 
@@ -374,108 +416,65 @@ namespace DrakiaXYZ.QuestTracker
         }
     }
 
-    /**
-     * Toggle the TasksScreenActive flag on and fetch the GraphicsRaycasters for mouse handling
-     */
     class TasksScreenShowPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(TasksScreen), nameof(TasksScreen.Show));
-        }
+            => AccessTools.Method(typeof(TasksScreen), nameof(TasksScreen.Show));
 
         [PatchPostfix]
         public static void PatchPostfix(TasksScreen __instance)
-        {
-#if DEBUG
-            Logger.LogDebug("Task Screen Shown, enable hooks");
-#endif
-
-            QuestTrackerPlugin.TasksScreenActive = true;
-            QuestTrackerPlugin.GraphicsRaycasters = UnityEngine.Object.FindObjectsOfType<GraphicRaycaster>();
-        }
+            => QuestTrackerPlugin.ActiveTasksScreen = __instance;
     }
 
-    /**
-     * Toggle the TasksScreenActive flag off
-     */
-    class TasksScreenClosePatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(TasksScreen), nameof(TasksScreen.Close));
-        }
-
-        [PatchPostfix]
-        public static void PatchPostfix(TasksScreen __instance)
-        {
-#if DEBUG
-            Logger.LogDebug("Task Screen Closed, disable hooks");
-#endif
-            QuestTrackerPlugin.TasksScreenActive = false;
-        }
-    }
-
-    /**
-     * Toggle the QuestsScreenActive flag on
-     */
     class QuestsScreenShowPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(QuestsScreen), nameof(QuestsScreen.Show));
-        }
+            => AccessTools.Method(typeof(QuestsScreen), nameof(QuestsScreen.Show));
 
         [PatchPostfix]
-        public static void PatchPostfix()
-        {
-#if DEBUG
-            Logger.LogDebug("Quest Screen Shown, enable hooks");
-#endif
-
-            QuestTrackerPlugin.QuestsScreenActive = true;
-            QuestTrackerPlugin.GraphicsRaycasters = UnityEngine.Object.FindObjectsOfType<GraphicRaycaster>();
-        }
+        public static void PatchPostfix(QuestsScreen __instance)
+            => QuestTrackerPlugin.ActiveQuestsScreen = __instance;
     }
 
-    /**
-     * Toggle the QuestsScreenActive flag off
-     */
-    class QuestsScreenClosePatch : ModulePatch
-    {
-        protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(QuestsScreen), nameof(QuestsScreen.Close));
-        }
-
-        [PatchPostfix]
-        public static void PatchPostfix()
-        {
-#if DEBUG
-            Logger.LogDebug("Quest Screen Closed, disable hooks");
-#endif
-            QuestTrackerPlugin.QuestsScreenActive = false;
-        }
-    }
-
-    /**
-     * Set the status text of tracked quests in the vendor quest window
-     */
     class QuestsListItemUpdateViewPatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod()
-        {
-            return AccessTools.Method(typeof(QuestListItem), nameof(QuestListItem.UpdateView));
-        }
+            => AccessTools.Method(typeof(QuestListItemView), nameof(QuestListItemView.UpdateView));
 
         [PatchPostfix]
-        public static void PatchPostfix(QuestListItem __instance, TextMeshProUGUI ____status)
+        public static void PatchPostfix(QuestListItemView __instance)
         {
+            var title = __instance._title;
             var quest = __instance.Quest;
-            if (QuestsTracker.IsTracked(quest))
+            if (title == null || quest == null)
             {
-                ____status.text = QuestTrackerPlugin.TrackedStatus;
-                ____status.color = QuestTrackerPlugin.TrackedColor;
+                return;
+            }
+
+            string marker = $" <color=#{ColorUtility.ToHtmlStringRGB(QuestTrackerPlugin.TrackedColor)}>{QuestTrackerPlugin.ConditionTracked}</color>";
+            string text = title.text ?? string.Empty;
+            if (text.EndsWith(marker, StringComparison.Ordinal))
+            {
+                text = text[..^marker.Length];
+            }
+
+            title.text = QuestsTracker.IsTracked(quest) ? text + marker : text;
+        }
+    }
+
+    class QuestViewUpdateViewPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod()
+            => AccessTools.Method(typeof(QuestView), nameof(QuestView.UpdateView));
+
+        [PatchPostfix]
+        public static void PatchPostfix(QuestView __instance)
+        {
+            var quest = __instance._quest;
+            if (quest != null && __instance._status != null && QuestsTracker.IsTracked(quest))
+            {
+                __instance._status.text = QuestTrackerPlugin.TrackedStatus;
+                __instance._status.color = QuestTrackerPlugin.TrackedColor;
             }
         }
     }
@@ -502,23 +501,17 @@ namespace DrakiaXYZ.QuestTracker
      */
     class NotesTaskStatusPatch : ModulePatch
     {
-        private static FieldInfo _questField;
-
         protected override MethodBase GetTargetMethod()
-        {
-            _questField = AccessTools.Field(typeof(NotesTask), "_quest");
-
-            return AccessTools.Method(typeof(NotesTask), nameof(NotesTask.SetBackgroundsColor));
-        }
+            => AccessTools.Method(typeof(NotesTask), nameof(NotesTask.SetBackgroundsColor));
 
         [PatchPostfix]
-        public static void PatchPostfix(NotesTask __instance, TextMeshProUGUI ____statusLabel)
+        public static void PatchPostfix(NotesTask __instance)
         {
-            var quest = _questField.GetValue(__instance) as Quest;
-            if (QuestsTracker.IsTracked(quest))
+            var quest = __instance._quest;
+            if (quest != null && __instance._statusLabel != null && QuestsTracker.IsTracked(quest))
             {
-                ____statusLabel.text = QuestTrackerPlugin.TrackedStatus;
-                ____statusLabel.color = QuestTrackerPlugin.TrackedColor;
+                __instance._statusLabel.text = QuestTrackerPlugin.TrackedStatus;
+                __instance._statusLabel.color = QuestTrackerPlugin.TrackedColor;
             }
         }
     }
@@ -532,22 +525,21 @@ namespace DrakiaXYZ.QuestTracker
         {
             // First try to find the Task List Fixes implementation
             Type compareClassType = Type.GetType("DrakiaXYZ.TaskListFixes.Comparers.QuestStatusComparer, DrakiaXYZ-TaskListFixes");
-            if (compareClassType == null)
-            {
-                compareClassType = typeof(QuestStatusComparer);
-            }
-
-            return AccessTools.Method(compareClassType, "Compare");
+            Type[] parameters = { typeof(Quest), typeof(Quest) };
+            return (compareClassType == null ? null : AccessTools.Method(compareClassType, "Compare", parameters))
+                ?? AccessTools.Method(typeof(QuestStatusComparer), nameof(QuestStatusComparer.Compare), parameters);
         }
 
         [PatchPostfix]
-        public static void PatchPostfix(object[] __args, ref int __result)
+        public static void PatchPostfix(Quest __0, Quest __1, ref int __result)
         {
-            Quest leftQuest = __args[0] as Quest;
-            Quest rightQuest = __args[1] as Quest;
+            if (__0 == null || __1 == null)
+            {
+                return;
+            }
 
-            bool leftTracked = QuestsTracker.IsTracked(leftQuest);
-            bool rightTracked = QuestsTracker.IsTracked(rightQuest);
+            bool leftTracked = QuestsTracker.IsTracked(__0);
+            bool rightTracked = QuestsTracker.IsTracked(__1);
             if (leftTracked && !rightTracked)
             {
                 __result = 1;
@@ -567,9 +559,9 @@ namespace DrakiaXYZ.QuestTracker
         protected override MethodBase GetTargetMethod() => typeof(GameWorld).GetMethod(nameof(GameWorld.OnGameStarted));
 
         [PatchPrefix]
-        public static void PatchPrefix()
+        public static void PatchPrefix(GameWorld __instance)
         {
-            QuestTrackerComponent.Enable();
+            QuestTrackerComponent.Enable(__instance);
         }
     }
 }

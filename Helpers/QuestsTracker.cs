@@ -1,11 +1,11 @@
 ﻿using BepInEx.Logging;
 using EFT;
 using EFT.Quests;
-using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 
 namespace DrakiaXYZ.QuestTracker.Helpers
 {
@@ -16,6 +16,15 @@ namespace DrakiaXYZ.QuestTracker.Helpers
         public static event EventHandler<Condition> ConditionTracked;
         public static event EventHandler<Condition> ConditionUntracked;
         
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            AllowTrailingCommas = true,
+            IncludeFields = true,
+            PropertyNameCaseInsensitive = true,
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            WriteIndented = true,
+        };
+
         private static QuestsTracker _instance = new QuestsTracker();
         private static ManualLogSource _logger;
         private static Profile _profile = null;
@@ -158,12 +167,7 @@ namespace DrakiaXYZ.QuestTracker.Helpers
             }
 
             string questsPath = Path.Combine(QuestTrackerPlugin.ConfigFolder, $"{_profile.Id}.json");
-            string jsonString = JsonConvert.SerializeObject(_instance._trackedQuests, Formatting.Indented);
-            File.Create(questsPath).Dispose();
-            StreamWriter streamWriter = new StreamWriter(questsPath);
-            streamWriter.Write(jsonString);
-            streamWriter.Flush();
-            streamWriter.Close();
+            File.WriteAllText(questsPath, JsonSerializer.Serialize(_instance._trackedQuests, JsonOptions));
         }
 
         public static bool Load(QuestController questController)
@@ -181,7 +185,8 @@ namespace DrakiaXYZ.QuestTracker.Helpers
             // If we fail to load the tracked quests, just use a blank list
             try
             {
-                _instance._trackedQuests = JsonConvert.DeserializeObject<Dictionary<string, TrackedQuestData>>(File.ReadAllText(questsPath));
+                _instance._trackedQuests = JsonSerializer.Deserialize<Dictionary<string, TrackedQuestData>>(
+                    File.ReadAllText(questsPath), JsonOptions) ?? new();
             }
             catch (Exception ex)
             {

@@ -1,12 +1,13 @@
-﻿using SPT.Reflection.Utils;
-using BepInEx.Configuration;
+﻿using BepInEx.Configuration;
+using BepInEx.Unity.IL2CPP.Configuration;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.Attributes;
 using BepInEx.Logging;
 using Comfort.Common;
 using DrakiaXYZ.QuestTracker.Helpers;
 using EFT;
 using EFT.Quests;
 using EFT.UI;
-using HarmonyLib;
 using System;
 using System.Collections.Generic;
 using UnityEngine;
@@ -34,7 +35,7 @@ namespace DrakiaXYZ.QuestTracker.Components
 
         protected ManualLogSource Logger;
 
-        public QuestTrackerComponent()
+        public QuestTrackerComponent(IntPtr pointer) : base(pointer)
         {
             Logger = BepInEx.Logging.Logger.CreateLogSource(GetType().Name);
         }
@@ -71,7 +72,9 @@ namespace DrakiaXYZ.QuestTracker.Components
             }
 
             // Add the panel to the BattleUiScreen
-            panel = Singleton<CommonUI>.Instance.EftBattleUIScreen.GetOrAddComponent<QuestTrackerPanelComponent>();
+            var panelHost = commonUi.EftBattleUIScreen.gameObject;
+            panel = panelHost.GetComponent(Il2CppType.Of<QuestTrackerPanelComponent>())?.Cast<QuestTrackerPanelComponent>()
+                ?? panelHost.AddComponent(Il2CppType.Of<QuestTrackerPanelComponent>()).Cast<QuestTrackerPanelComponent>();
             panel.Visible = Settings.VisibleAtRaidStart.Value;
             if (panel.Visible && Settings.AutoHide.Value)
             {
@@ -81,7 +84,6 @@ namespace DrakiaXYZ.QuestTracker.Components
             AttachEvents();
 
             // Add any current map quests
-            var localGameBaseType = PatchConstants.LocalGameType.BaseType;
             locationId = abstractGame.LocationObjectId;
             foreach (var quest in player.Profile.QuestsData)
             {
@@ -142,6 +144,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             return false;
         }
 
+        [HideFromIl2Cpp]
         private void SettingsChanged(object sender, EventArgs args)
         {
             SettingChangedEventArgs e = (SettingChangedEventArgs)args;
@@ -170,6 +173,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             CacheQuests();
         }
 
+        [HideFromIl2Cpp]
         private void GuiSettingsChanged(object sender, EventArgs args)
         {
             SettingChangedEventArgs e = (SettingChangedEventArgs)args;
@@ -238,6 +242,7 @@ namespace DrakiaXYZ.QuestTracker.Components
             panel.SetQuests(trackedQuests, mapQuests);
         }
 
+        [HideFromIl2Cpp]
         private void RebuildCache(object sender, object el)
         {
             CacheQuests();
@@ -289,7 +294,8 @@ namespace DrakiaXYZ.QuestTracker.Components
             foreach (var quest in trackedQuests.Values)
             {
                 questsHash = questsHash * 31 + quest.Item1.Id.GetHashCode();
-                questsHash = questsHash * 31 + quest.Item1.Progress.GetHashCode();
+                var progress = quest.Item1.Progress;
+                questsHash = HashCode.Combine(questsHash, progress.Item1, progress.Item2);
                 questsHash = questsHash * 31 + quest.Item2.GetHashCode();
             }
 
@@ -298,7 +304,8 @@ namespace DrakiaXYZ.QuestTracker.Components
                 foreach (var quest in mapQuests)
                 {
                     questsHash = questsHash * 31 + quest.Id.GetHashCode();
-                    questsHash = questsHash * 31 + quest.Progress.GetHashCode();
+                    var progress = quest.Progress;
+                    questsHash = HashCode.Combine(questsHash, progress.Item1, progress.Item2);
                 }
             }
 
@@ -310,12 +317,16 @@ namespace DrakiaXYZ.QuestTracker.Components
             return false;
         }
 
-        public static void Enable()
+        internal static void Enable(GameWorld gameWorld)
         {
-            if (Singleton<AbstractGame>.Instantiated)
+            if (Singleton<AbstractGame>.Instantiated && gameWorld != null)
             {
-                var gameWorld = Singleton<GameWorld>.Instance;
-                gameWorld.GetOrAddComponent<QuestTrackerComponent>();
+                var host = gameWorld.gameObject;
+                var componentType = Il2CppType.Of<QuestTrackerComponent>();
+                if (host.GetComponent(componentType) == null)
+                {
+                    host.AddComponent(componentType);
+                }
             }
         }
 
@@ -351,7 +362,8 @@ namespace DrakiaXYZ.QuestTracker.Components
         /**
          * Custom KeyPressed check that handles modifiers, but also lets you hit more than one key at a time
          */
-        bool IsKeyPressed(KeyboardShortcut key)
+        [HideFromIl2Cpp]
+        private bool IsKeyPressed(KeyboardShortcut key)
         {
             if (!Input.GetKeyDown(key.MainKey))
             {
